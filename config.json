@@ -1,0 +1,31 @@
+{
+    "normal_scale": "100%",
+    "monitor": "2",
+    "poll_interval": 1.0,
+    "auto_start_monitor": true,
+    "start_with_windows": true,
+    "start_hidden_to_tray": true,
+    "restore_on_exit": true,
+    "close_action": "tray",
+    "retry_count": 3,
+    "retry_delay": 0.5,
+    "startup_delay": 0.5,
+    "applications": [
+        {
+            "id": "70f335059fa547b88a8564c720f9376d",
+            "exe": "Code.exe",
+            "path": "C:/Users/tostuf/AppData/Local/Programs/Microsoft VS Code/Code.exe",
+            "scale": "200%",
+            "priority": 100,
+            "enabled": true
+        },
+        {
+            "id": "126be6baa3fb4603b344f275a3e05777",
+            "exe": "Firefox.exe",
+            "path": "C:/Users/tostuf/Desktop/Firefox.exe",
+            "scale": "200%",
+            "priority": 100,
+            "enabled": true
+        }
+    ]
+}

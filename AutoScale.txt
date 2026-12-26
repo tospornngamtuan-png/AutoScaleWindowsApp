@@ -1,0 +1,3191 @@
+# -*- coding: utf-8 -*-
+
+"""
+AutoScale Manager v3.2
+Windows Display Scale Auto Manager
+
+Features
+--------
+1. Unlimited application profiles
+2. Enable / Disable each application
+3. Priority system
+4. Remember original Windows Scale
+5. Restore original Scale
+6. Multi-monitor support
+7. Start with Windows
+8. Launch application
+9. psutil process detection
+10. Configurable polling interval
+11. System Tray
+12. Close behavior:
+    - Exit completely
+    - Minimize to System Tray
+13. Auto Monitor on startup
+14. Logging / status
+15. Test Scale
+16. Read current Scale
+17. Manual Restore
+18. Safe process handling
+
+Requires
+--------
+Python 3.10+
+Windows
+SetDpi.exe
+
+Optional
+--------
+psutil
+pystray
+Pillow
+"""
+
+import os
+import sys
+import json
+import time
+import uuid
+import shutil
+import ctypes
+import threading
+import subprocess
+from pathlib import Path
+from datetime import datetime
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+
+
+# ============================================================
+# APPLICATION INFO
+# ============================================================
+
+APP_NAME = "AutoScale Manager"
+VERSION = "3.2"
+
+CHECK_INTERVAL_DEFAULT = 1.0
+
+SCALE_OPTIONS = [
+    "100%",
+    "125%",
+    "150%",
+    "175%",
+    "200%",
+    "225%",
+    "250%",
+    "300%",
+]
+
+DEFAULT_CONFIG = {
+    "normal_scale": "200%",
+    "monitor": "",
+    "poll_interval": 1.0,
+
+    "auto_start_monitor": True,
+    "start_with_windows": False,
+
+    "restore_on_exit": True,
+
+    # close_action:
+    # "exit" = close program
+    # "tray" = minimize to system tray
+    "close_action": "tray",
+
+    "applications": []
+}
+
+
+# ============================================================
+# PATH
+# ============================================================
+
+if getattr(sys, "frozen", False):
+    APP_DIR = Path(sys.executable).resolve().parent
+
+    try:
+        RESOURCE_DIR = Path(sys._MEIPASS)
+    except Exception:
+        RESOURCE_DIR = APP_DIR
+else:
+    APP_DIR = Path(__file__).resolve().parent
+    RESOURCE_DIR = APP_DIR
+
+
+CONFIG_FILE = APP_DIR / "config.json"
+
+# First check bundled SetDpi.exe
+SETDPI_EXE = RESOURCE_DIR / "SetDpi.exe"
+
+# Fallback to application directory
+if not SETDPI_EXE.exists():
+    SETDPI_EXE = APP_DIR / "SetDpi.exe"
+
+
+# ============================================================
+# OPTIONAL MODULES
+# ============================================================
+
+try:
+    import psutil
+
+    PSUTIL_AVAILABLE = True
+except ImportError:
+    psutil = None
+    PSUTIL_AVAILABLE = False
+
+
+try:
+    import pystray
+    from PIL import Image, ImageDraw
+
+    TRAY_AVAILABLE = True
+except ImportError:
+    pystray = None
+    Image = None
+    ImageDraw = None
+    TRAY_AVAILABLE = False
+
+
+# ============================================================
+# WINDOWS HELPERS
+# ============================================================
+
+CREATE_NO_WINDOW = 0x08000000
+
+
+def hide_console_startupinfo():
+    """
+    Hide console window when launching SetDpi.exe.
+    """
+
+    startupinfo = None
+
+    if os.name == "nt":
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = subprocess.SW_HIDE
+
+    return startupinfo
+
+
+# ============================================================
+# CONFIG
+# ============================================================
+
+def normalize_app(item):
+    """
+    Make sure application configuration has all required fields.
+    """
+
+    if not isinstance(item, dict):
+        item = {}
+
+    result = {
+        "id": item.get("id") or uuid.uuid4().hex,
+        "exe": str(item.get("exe", "")).strip(),
+        "path": str(item.get("path", "")).strip(),
+        "scale": item.get("scale", "100%"),
+        "priority": int(item.get("priority", 100)),
+        "enabled": bool(item.get("enabled", True)),
+    }
+
+    if result["scale"] not in SCALE_OPTIONS:
+        result["scale"] = "100%"
+
+    return result
+
+
+def load_config():
+    """
+    Load config.json.
+    """
+
+    config = DEFAULT_CONFIG.copy()
+
+    if not CONFIG_FILE.exists():
+        return config
+
+    try:
+        with CONFIG_FILE.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        if isinstance(data, dict):
+            config.update(data)
+
+        # Migration from older versions
+        if "auto_start" in config and "auto_start_monitor" not in data:
+            config["auto_start_monitor"] = bool(config["auto_start"])
+
+        applications = config.get("applications", [])
+
+        if not isinstance(applications, list):
+            applications = []
+
+        config["applications"] = [
+            normalize_app(item)
+            for item in applications
+        ]
+
+        try:
+            config["poll_interval"] = float(
+                config.get("poll_interval", 1.0)
+            )
+        except Exception:
+            config["poll_interval"] = 1.0
+
+        if config["poll_interval"] < 0.2:
+            config["poll_interval"] = 0.2
+
+        if config.get("close_action") not in ("exit", "tray"):
+            config["close_action"] = "tray"
+
+        return config
+
+    except Exception as e:
+        print("Config load error:", e)
+        return DEFAULT_CONFIG.copy()
+
+
+def save_config(config):
+    """
+    Save config.json safely.
+    """
+
+    try:
+        temp_file = CONFIG_FILE.with_suffix(".tmp")
+
+        with temp_file.open("w", encoding="utf-8") as f:
+            json.dump(
+                config,
+                f,
+                ensure_ascii=False,
+                indent=4
+            )
+
+        temp_file.replace(CONFIG_FILE)
+
+        return True
+
+    except Exception as e:
+        print("Config save error:", e)
+        return False
+
+
+# ============================================================
+# SET DPI
+# ============================================================
+
+def ensure_setdpi():
+    """
+    Check SetDpi.exe.
+    """
+
+    if not SETDPI_EXE.exists():
+        return False
+
+    return True
+
+
+def run_setdpi(arguments):
+    """
+    Execute SetDpi.exe.
+
+    arguments example:
+        ["100"]
+        ["get", "1"]
+        ["value", "1"]
+    """
+
+    if not ensure_setdpi():
+        return False, "", "ไม่พบ SetDpi.exe"
+
+    command = [
+        str(SETDPI_EXE),
+        *[str(x) for x in arguments]
+    ]
+
+    try:
+
+        startupinfo = hide_console_startupinfo()
+
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            startupinfo=startupinfo,
+            creationflags=CREATE_NO_WINDOW,
+            encoding="utf-8",
+            errors="replace"
+        )
+
+        stdout = (result.stdout or "").strip()
+        stderr = (result.stderr or "").strip()
+
+        if result.returncode != 0:
+            return False, stdout, stderr
+
+        return True, stdout, stderr
+
+    except subprocess.TimeoutExpired:
+        return False, "", "SetDpi.exe timeout"
+
+    except Exception as e:
+        return False, "", str(e)
+
+
+def set_scale(scale, monitor=""):
+    """
+    Set Windows Display Scale.
+
+    scale:
+        100%
+        125%
+        150%
+        ...
+
+    monitor:
+        "" = default/all behavior
+        "1"
+        "2"
+        etc.
+    """
+
+    value = str(scale).replace("%", "").strip()
+
+    if not value.isdigit():
+        return False, f"ค่า Scale ไม่ถูกต้อง: {scale}"
+
+    args = [value]
+
+    if str(monitor).strip():
+        args.append(str(monitor).strip())
+
+    success, stdout, stderr = run_setdpi(args)
+
+    if success:
+        return True, stdout or "Scale changed"
+
+    return False, stderr or stdout or "ไม่สามารถเปลี่ยน Scale ได้"
+
+
+def get_current_scale(monitor=""):
+    """
+    Read current Scale using SetDpi.exe.
+
+    Tries:
+        SetDpi.exe value [monitor]
+        SetDpi.exe get [monitor]
+    """
+
+    monitor = str(monitor).strip()
+
+    attempts = []
+
+    if monitor:
+        attempts.append(["value", monitor])
+        attempts.append(["get", monitor])
+    else:
+        attempts.append(["value"])
+        attempts.append(["get"])
+
+    for args in attempts:
+
+        success, stdout, stderr = run_setdpi(args)
+
+        if not success:
+            continue
+
+        text = (stdout or "").strip()
+
+        # Try to extract scale from output
+        import re
+
+        matches = re.findall(r"(\d{3})\s*%?", text)
+
+        for value in matches:
+
+            number = int(value)
+
+            if number in [100, 125, 150, 175, 200, 225, 250, 300]:
+                return f"{number}%"
+
+        # If tool outputs only number
+        if text.isdigit():
+            number = int(text)
+
+            if number in [100, 125, 150, 175, 200, 225, 250, 300]:
+                return f"{number}%"
+
+    return None
+
+
+# ============================================================
+# PROCESS DETECTION
+# ============================================================
+
+def get_running_processes():
+    """
+    Return:
+
+    [
+        {
+            "name": "notepad.exe",
+            "exe": "C:\\Windows\\notepad.exe"
+        }
+    ]
+
+    psutil is preferred.
+    """
+
+    processes = []
+
+    if PSUTIL_AVAILABLE:
+
+        try:
+
+            for proc in psutil.process_iter(
+                ["name", "exe"]
+            ):
+
+                try:
+
+                    name = proc.info.get("name") or ""
+                    exe = proc.info.get("exe") or ""
+
+                    if name:
+                        processes.append({
+                            "name": name.lower(),
+                            "exe": exe.lower()
+                        })
+
+                except (
+                    psutil.NoSuchProcess,
+                    psutil.AccessDenied,
+                    psutil.ZombieProcess
+                ):
+                    continue
+
+            return processes
+
+        except Exception:
+            pass
+
+    # ========================================================
+    # Fallback tasklist
+    # ========================================================
+
+    try:
+
+        result = subprocess.run(
+            [
+                "tasklist",
+                "/FO",
+                "CSV",
+                "/NH"
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=CREATE_NO_WINDOW,
+            encoding="utf-8",
+            errors="replace"
+        )
+
+        import csv
+        from io import StringIO
+
+        reader = csv.reader(
+            StringIO(result.stdout)
+        )
+
+        for row in reader:
+
+            if not row:
+                continue
+
+            name = row[0].strip().lower()
+
+            if name:
+                processes.append({
+                    "name": name,
+                    "exe": ""
+                })
+
+    except Exception:
+        pass
+
+    return processes
+
+
+def app_matches(app, processes):
+    """
+    Determine whether an application profile is running.
+    """
+
+    if not app.get("enabled", True):
+        return False
+
+    target_exe = app.get("exe", "").strip().lower()
+    target_path = app.get("path", "").strip().lower()
+
+    if not target_exe:
+        return False
+
+    for proc in processes:
+
+        proc_name = proc.get("name", "").lower()
+        proc_path = proc.get("exe", "").lower()
+
+        if proc_name != target_exe:
+            continue
+
+        # If a path is configured, use it when available.
+        if target_path and proc_path:
+
+            try:
+                if os.path.normcase(proc_path) == os.path.normcase(
+                    target_path
+                ):
+                    return True
+            except Exception:
+                if proc_path == target_path:
+                    return True
+
+            continue
+
+        # Path unavailable -> fallback to process name
+        return True
+
+    return False
+
+
+# ============================================================
+# START WITH WINDOWS
+# ============================================================
+
+def get_startup_folder():
+    """
+    Windows Startup folder.
+    """
+
+    appdata = os.environ.get("APPDATA")
+
+    if not appdata:
+        return None
+
+    return Path(
+        appdata
+    ) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+
+
+def get_startup_shortcut():
+    folder = get_startup_folder()
+
+    if not folder:
+        return None
+
+    return folder / "AutoScale Manager.lnk"
+
+
+def create_startup_shortcut():
+    """
+    Create .lnk in Windows Startup folder.
+    """
+
+    shortcut = get_startup_shortcut()
+
+    if not shortcut:
+        return False, "ไม่พบ Startup Folder"
+
+    try:
+
+        shortcut.parent.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        if getattr(sys, "frozen", False):
+
+            target = Path(sys.executable).resolve()
+            working_dir = target.parent
+
+        else:
+
+            target = Path(sys.executable).resolve()
+            working_dir = APP_DIR
+
+            script = Path(__file__).resolve()
+
+        # PowerShell creates shortcut
+        if getattr(sys, "frozen", False):
+
+            ps_target = str(target).replace("'", "''")
+            ps_working = str(working_dir).replace("'", "''")
+            ps_shortcut = str(shortcut).replace("'", "''")
+
+            command = (
+                "$ws = New-Object -ComObject WScript.Shell; "
+                f"$s = $ws.CreateShortcut('{ps_shortcut}'); "
+                f"$s.TargetPath = '{ps_target}'; "
+                f"$s.WorkingDirectory = '{ps_working}'; "
+                "$s.WindowStyle = 7; "
+                "$s.Save()"
+            )
+
+        else:
+
+            ps_target = str(target).replace("'", "''")
+            ps_working = str(working_dir).replace("'", "''")
+            ps_script = str(script).replace("'", "''")
+            ps_shortcut = str(shortcut).replace("'", "''")
+
+            command = (
+                "$ws = New-Object -ComObject WScript.Shell; "
+                f"$s = $ws.CreateShortcut('{ps_shortcut}'); "
+                f"$s.TargetPath = '{ps_target}'; "
+                f"$s.Arguments = '\"{ps_script}\"'; "
+                f"$s.WorkingDirectory = '{ps_working}'; "
+                "$s.WindowStyle = 7; "
+                "$s.Save()"
+            )
+
+        subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                command
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=CREATE_NO_WINDOW
+        )
+
+        if shortcut.exists():
+            return True, str(shortcut)
+
+        return False, "สร้าง Shortcut ไม่สำเร็จ"
+
+    except Exception as e:
+
+        return False, str(e)
+
+
+def remove_startup_shortcut():
+
+    shortcut = get_startup_shortcut()
+
+    if not shortcut:
+        return False
+
+    try:
+
+        if shortcut.exists():
+            shortcut.unlink()
+
+        return True
+
+    except Exception:
+        return False
+
+
+def startup_enabled():
+
+    shortcut = get_startup_shortcut()
+
+    return bool(
+        shortcut and shortcut.exists()
+    )
+
+
+# ============================================================
+# TRAY ICON
+# ============================================================
+
+def create_tray_image():
+
+    if not TRAY_AVAILABLE:
+        return None
+
+    image = Image.new(
+        "RGBA",
+        (64, 64),
+        (30, 30, 30, 255)
+    )
+
+    draw = ImageDraw.Draw(image)
+
+    # Monitor
+    draw.rounded_rectangle(
+        (8, 8, 56, 42),
+        radius=5,
+        outline=(255, 255, 255, 255),
+        width=3
+    )
+
+    draw.line(
+        (32, 42, 32, 53),
+        fill=(255, 255, 255, 255),
+        width=3
+    )
+
+    draw.line(
+        (20, 54, 44, 54),
+        fill=(255, 255, 255, 255),
+        width=3
+    )
+
+    return image
+
+
+# ============================================================
+# AUTO SCALE ENGINE
+# ============================================================
+
+class AutoScaleEngine:
+
+    def __init__(self, manager):
+
+        self.manager = manager
+
+        self.running = False
+        self.thread = None
+
+        self.lock = threading.RLock()
+
+        self.active_app_id = None
+        self.original_scale = None
+
+        self.last_scale = None
+
+    # --------------------------------------------------------
+    # START
+    # --------------------------------------------------------
+
+    def start(self):
+
+        with self.lock:
+
+            if self.running:
+                return
+
+            self.running = True
+
+            self.thread = threading.Thread(
+                target=self.monitor_loop,
+                daemon=True
+            )
+
+            self.thread.start()
+
+        self.manager.log(
+            "Auto Monitor เริ่มทำงาน"
+        )
+
+        self.manager.update_status_async(
+            "กำลัง Monitor..."
+        )
+
+    # --------------------------------------------------------
+    # STOP
+    # --------------------------------------------------------
+
+    def stop(self, restore=True):
+
+        with self.lock:
+
+            self.running = False
+
+        if (
+            self.thread
+            and self.thread.is_alive()
+            and threading.current_thread() != self.thread
+        ):
+
+            self.thread.join(
+                timeout=3
+            )
+
+        self.thread = None
+
+        if restore:
+            self.restore_original()
+
+        self.manager.log(
+            "Auto Monitor หยุดทำงาน"
+        )
+
+        self.manager.update_status_async(
+            "หยุด Monitor"
+        )
+
+    # --------------------------------------------------------
+    # MONITOR
+    # --------------------------------------------------------
+
+    def monitor_loop(self):
+
+        while True:
+
+            with self.lock:
+
+                if not self.running:
+                    break
+
+            try:
+
+                self.check_once()
+
+            except Exception as e:
+
+                self.manager.log(
+                    f"Monitor Error: {e}"
+                )
+
+            interval = self.manager.get_poll_interval()
+
+            time.sleep(interval)
+
+    # --------------------------------------------------------
+    # CHECK
+    # --------------------------------------------------------
+
+    def check_once(self):
+
+        processes = get_running_processes()
+
+        config = self.manager.config
+
+        candidates = []
+
+        for app in config.get(
+            "applications",
+            []
+        ):
+
+            if app_matches(
+                app,
+                processes
+            ):
+
+                try:
+                    priority = int(
+                        app.get(
+                            "priority",
+                            100
+                        )
+                    )
+                except Exception:
+                    priority = 100
+
+                candidates.append(
+                    (
+                        priority,
+                        app
+                    )
+                )
+
+        if not candidates:
+
+            if self.active_app_id is not None:
+
+                self.manager.log(
+                    "ไม่พบโปรแกรมเป้าหมาย → Restore Scale"
+                )
+
+                self.restore_original()
+
+            self.active_app_id = None
+
+            return
+
+        # Lower priority number = higher priority
+        candidates.sort(
+            key=lambda x: x[0]
+        )
+
+        selected = candidates[0][1]
+
+        selected_id = selected.get("id")
+
+        target_scale = selected.get(
+            "scale",
+            "100%"
+        )
+
+        # ----------------------------------------------------
+        # First target
+        # ----------------------------------------------------
+
+        if self.active_app_id is None:
+
+            current_scale = get_current_scale(
+                self.manager.get_monitor()
+            )
+
+            if current_scale:
+
+                self.original_scale = current_scale
+
+                self.manager.log(
+                    f"จำ Scale เดิม: {current_scale}"
+                )
+
+            else:
+
+                normal_scale = config.get(
+                    "normal_scale",
+                    "200%"
+                )
+
+                self.original_scale = normal_scale
+
+                self.manager.log(
+                    "อ่าน Scale เดิมไม่ได้ "
+                    f"ใช้ค่า Normal Scale: {normal_scale}"
+                )
+
+        # ----------------------------------------------------
+        # Change target
+        # ----------------------------------------------------
+
+        if (
+            self.active_app_id != selected_id
+            or self.last_scale != target_scale
+        ):
+
+            self.manager.log(
+                f"พบ {selected.get('exe')} "
+                f"→ Scale {target_scale}"
+            )
+
+            success, result = set_scale(
+                target_scale,
+                self.manager.get_monitor()
+            )
+
+            if success:
+
+                self.last_scale = target_scale
+                self.active_app_id = selected_id
+
+                self.manager.log(
+                    f"เปลี่ยน Scale สำเร็จ: {target_scale}"
+                )
+
+                self.manager.update_status_async(
+                    f"{selected.get('exe')} → {target_scale}"
+                )
+
+            else:
+
+                self.manager.log(
+                    f"เปลี่ยน Scale ไม่สำเร็จ: {result}"
+                )
+
+    # --------------------------------------------------------
+    # RESTORE
+    # --------------------------------------------------------
+
+    def restore_original(self):
+
+        if self.original_scale is None:
+            return
+
+        scale = self.original_scale
+
+        self.manager.log(
+            f"Restore Scale → {scale}"
+        )
+
+        success, result = set_scale(
+            scale,
+            self.manager.get_monitor()
+        )
+
+        if success:
+
+            self.manager.log(
+                f"Restore สำเร็จ: {scale}"
+            )
+
+            self.manager.update_status_async(
+                f"Restore → {scale}"
+            )
+
+        else:
+
+            self.manager.log(
+                f"Restore ไม่สำเร็จ: {result}"
+            )
+
+        self.original_scale = None
+        self.last_scale = None
+        self.active_app_id = None
+
+
+# ============================================================
+# MAIN APPLICATION
+# ============================================================
+
+class AutoScaleManager:
+
+    def __init__(self, root):
+
+        self.root = root
+
+        self.config = load_config()
+
+        self.engine = AutoScaleEngine(
+            self
+        )
+
+        self.tray_icon = None
+
+        self.real_exit = False
+
+        self.log_queue = []
+
+        self.status_var = tk.StringVar(
+            value="พร้อมทำงาน"
+        )
+
+        self.close_action_var = tk.StringVar(
+            value=self.config.get(
+                "close_action",
+                "tray"
+            )
+        )
+
+        self.auto_monitor_var = tk.BooleanVar(
+            value=self.config.get(
+                "auto_start_monitor",
+                True
+            )
+        )
+
+        self.start_windows_var = tk.BooleanVar(
+            value=self.config.get(
+                "start_with_windows",
+                False
+            )
+        )
+
+        self.restore_exit_var = tk.BooleanVar(
+            value=self.config.get(
+                "restore_on_exit",
+                True
+            )
+        )
+
+        self.normal_scale_var = tk.StringVar(
+            value=self.config.get(
+                "normal_scale",
+                "200%"
+            )
+        )
+
+        self.monitor_var = tk.StringVar(
+            value=str(
+                self.config.get(
+                    "monitor",
+                    ""
+                )
+            )
+        )
+
+        self.poll_var = tk.StringVar(
+            value=str(
+                self.config.get(
+                    "poll_interval",
+                    1.0
+                )
+            )
+        )
+
+        self.create_gui()
+
+        self.root.protocol(
+            "WM_DELETE_WINDOW",
+            self.on_close
+        )
+
+        self.refresh_list()
+
+        self.update_startup_state()
+
+        # Start tray only when requested.
+        if self.close_action_var.get() == "tray":
+            self.create_tray()
+
+        # Auto Monitor
+        if self.auto_monitor_var.get():
+            self.root.after(
+                800,
+                self.start_monitor
+            )
+
+    # ========================================================
+    # GUI
+    # ========================================================
+
+    def create_gui(self):
+
+        self.root.title(
+            f"{APP_NAME} v{VERSION}"
+        )
+
+        self.root.geometry(
+            "1180x760"
+        )
+
+        self.root.minsize(
+            950,
+            650
+        )
+
+        self.root.columnconfigure(
+            0,
+            weight=1
+        )
+
+        self.root.rowconfigure(
+            2,
+            weight=1
+        )
+
+        # ====================================================
+        # TITLE
+        # ====================================================
+
+        title_frame = ttk.Frame(
+            self.root,
+            padding=(12, 10)
+        )
+
+        title_frame.grid(
+            row=0,
+            column=0,
+            sticky="ew"
+        )
+
+        title_frame.columnconfigure(
+            0,
+            weight=1
+        )
+
+        ttk.Label(
+            title_frame,
+            text=f"{APP_NAME} v{VERSION}",
+            font=(
+                "Segoe UI",
+                18,
+                "bold"
+            )
+        ).grid(
+            row=0,
+            column=0,
+            sticky="w"
+        )
+
+        ttk.Label(
+            title_frame,
+            text="Automatic Windows Display Scale Manager",
+            foreground="#666666"
+        ).grid(
+            row=1,
+            column=0,
+            sticky="w"
+        )
+
+        # ====================================================
+        # TOOLBAR
+        # ====================================================
+
+        toolbar = ttk.Frame(
+            self.root,
+            padding=(10, 0, 10, 8)
+        )
+
+        toolbar.grid(
+            row=1,
+            column=0,
+            sticky="ew"
+        )
+
+        buttons = [
+            (
+                "➕ เพิ่มรายการ",
+                self.add_application
+            ),
+            (
+                "🗑 ลบรายการ",
+                self.delete_application
+            ),
+            (
+                "▶ ทดสอบ Scale",
+                self.test_scale
+            ),
+            (
+                "🔍 อ่าน Scale ปัจจุบัน",
+                self.read_current_scale
+            ),
+            (
+                "↩ Restore Scale",
+                self.manual_restore
+            ),
+            (
+                "🚀 เปิดโปรแกรม",
+                self.launch_selected
+            ),
+            (
+                "▶ เริ่ม Auto Monitor",
+                self.toggle_monitor
+            ),
+        ]
+
+        for i, (text, command) in enumerate(buttons):
+
+            ttk.Button(
+                toolbar,
+                text=text,
+                command=command
+            ).grid(
+                row=0,
+                column=i,
+                padx=3
+            )
+
+        # ====================================================
+        # MAIN
+        # ====================================================
+
+        main = ttk.Frame(
+            self.root,
+            padding=(10, 0, 10, 10)
+        )
+
+        main.grid(
+            row=2,
+            column=0,
+            sticky="nsew"
+        )
+
+        main.columnconfigure(
+            0,
+            weight=1
+        )
+
+        main.rowconfigure(
+            1,
+            weight=1
+        )
+
+        # ====================================================
+        # SETTINGS
+        # ====================================================
+
+        settings = ttk.LabelFrame(
+            main,
+            text="ตั้งค่าระบบ",
+            padding=10
+        )
+
+        settings.grid(
+            row=0,
+            column=0,
+            sticky="ew",
+            pady=(0, 8)
+        )
+
+        settings.columnconfigure(
+            5,
+            weight=1
+        )
+
+        ttk.Label(
+            settings,
+            text="Normal Scale:"
+        ).grid(
+            row=0,
+            column=0,
+            padx=5,
+            sticky="w"
+        )
+
+        ttk.Combobox(
+            settings,
+            textvariable=self.normal_scale_var,
+            values=SCALE_OPTIONS,
+            state="readonly",
+            width=10
+        ).grid(
+            row=0,
+            column=1,
+            padx=5
+        )
+
+        ttk.Label(
+            settings,
+            text="Monitor:"
+        ).grid(
+            row=0,
+            column=2,
+            padx=(15, 5)
+        )
+
+        monitor_combo = ttk.Combobox(
+            settings,
+            textvariable=self.monitor_var,
+            values=[
+                "",
+                "1",
+                "2",
+                "3",
+                "4",
+                "5"
+            ],
+            width=8,
+            state="readonly"
+        )
+
+        monitor_combo.grid(
+            row=0,
+            column=3,
+            padx=5
+        )
+
+        ttk.Label(
+            settings,
+            text="Polling:"
+        ).grid(
+            row=0,
+            column=4,
+            padx=(15, 5)
+        )
+
+        ttk.Entry(
+            settings,
+            textvariable=self.poll_var,
+            width=8
+        ).grid(
+            row=0,
+            column=5,
+            padx=5,
+            sticky="w"
+        )
+
+        ttk.Label(
+            settings,
+            text="วินาที"
+        ).grid(
+            row=0,
+            column=6,
+            padx=3
+        )
+
+        ttk.Button(
+            settings,
+            text="💾 บันทึกการตั้งค่า",
+            command=self.save_settings
+        ).grid(
+            row=0,
+            column=7,
+            padx=(15, 5)
+        )
+
+        # ====================================================
+        # OPTIONS
+        # ====================================================
+
+        options = ttk.LabelFrame(
+            main,
+            text="ตัวเลือกการทำงาน",
+            padding=10
+        )
+
+        options.grid(
+            row=1,
+            column=0,
+            sticky="nsew",
+            pady=(0, 8)
+        )
+
+        # ----------------------------------------------------
+        # Top option row
+        # ----------------------------------------------------
+
+        ttk.Checkbutton(
+            options,
+            text="เริ่ม Auto Monitor อัตโนมัติเมื่อเปิดโปรแกรม",
+            variable=self.auto_monitor_var,
+            command=self.on_options_changed
+        ).grid(
+            row=0,
+            column=0,
+            sticky="w",
+            padx=5,
+            pady=3
+        )
+
+        ttk.Checkbutton(
+            options,
+            text="Restore Scale เมื่อปิดโปรแกรม",
+            variable=self.restore_exit_var,
+            command=self.on_options_changed
+        ).grid(
+            row=0,
+            column=1,
+            sticky="w",
+            padx=25,
+            pady=3
+        )
+
+        ttk.Checkbutton(
+            options,
+            text="เริ่มพร้อม Windows",
+            variable=self.start_windows_var,
+            command=self.on_start_windows_changed
+        ).grid(
+            row=0,
+            column=2,
+            sticky="w",
+            padx=25,
+            pady=3
+        )
+
+        # ----------------------------------------------------
+        # Close behavior
+        # ----------------------------------------------------
+
+        ttk.Label(
+            options,
+            text="เมื่อกดปิดหน้าต่าง:"
+        ).grid(
+            row=1,
+            column=0,
+            sticky="w",
+            padx=5,
+            pady=(10, 3)
+        )
+
+        ttk.Radiobutton(
+            options,
+            text="ปิดโปรแกรมทันที",
+            value="exit",
+            variable=self.close_action_var,
+            command=self.on_close_action_changed
+        ).grid(
+            row=1,
+            column=1,
+            sticky="w",
+            padx=25,
+            pady=(10, 3)
+        )
+
+        ttk.Radiobutton(
+            options,
+            text="ย่อลง System Tray",
+            value="tray",
+            variable=self.close_action_var,
+            command=self.on_close_action_changed
+        ).grid(
+            row=1,
+            column=2,
+            sticky="w",
+            padx=25,
+            pady=(10, 3)
+        )
+
+        # ====================================================
+        # APPLICATION LIST
+        # ====================================================
+
+        list_frame = ttk.LabelFrame(
+            options,
+            text="รายการ Auto Scale",
+            padding=8
+        )
+
+        list_frame.grid(
+            row=2,
+            column=0,
+            columnspan=4,
+            sticky="nsew",
+            pady=(10, 0)
+        )
+
+        options.rowconfigure(
+            2,
+            weight=1
+        )
+
+        options.columnconfigure(
+            0,
+            weight=1
+        )
+
+        # Tree
+        columns = (
+            "enabled",
+            "exe",
+            "scale",
+            "priority",
+            "status",
+            "path"
+        )
+
+        self.tree = ttk.Treeview(
+            list_frame,
+            columns=columns,
+            show="headings",
+            selectmode="extended"
+        )
+
+        headings = {
+            "enabled": "ใช้งาน",
+            "exe": "โปรแกรม",
+            "scale": "Scale",
+            "priority": "Priority",
+            "status": "สถานะ",
+            "path": "Path"
+        }
+
+        widths = {
+            "enabled": 70,
+            "exe": 180,
+            "scale": 90,
+            "priority": 80,
+            "status": 110,
+            "path": 500
+        }
+
+        for column in columns:
+
+            self.tree.heading(
+                column,
+                text=headings[column]
+            )
+
+            self.tree.column(
+                column,
+                width=widths[column],
+                anchor=(
+                    "center"
+                    if column in (
+                        "enabled",
+                        "scale",
+                        "priority",
+                        "status"
+                    )
+                    else "w"
+                )
+            )
+
+        self.tree.grid(
+            row=0,
+            column=0,
+            sticky="nsew"
+        )
+
+        scrollbar = ttk.Scrollbar(
+            list_frame,
+            orient="vertical",
+            command=self.tree.yview
+        )
+
+        scrollbar.grid(
+            row=0,
+            column=1,
+            sticky="ns"
+        )
+
+        self.tree.configure(
+            yscrollcommand=scrollbar.set
+        )
+
+        list_frame.rowconfigure(
+            0,
+            weight=1
+        )
+
+        list_frame.columnconfigure(
+            0,
+            weight=1
+        )
+
+        self.tree.bind(
+            "<Double-1>",
+            self.edit_selected
+        )
+
+        self.tree.bind(
+            "<Button-1>",
+            self.tree_click
+        )
+
+        # ====================================================
+        # STATUS / LOG
+        # ====================================================
+
+        log_frame = ttk.LabelFrame(
+            main,
+            text="สถานะ / Log",
+            padding=8
+        )
+
+        log_frame.grid(
+            row=2,
+            column=0,
+            sticky="nsew"
+        )
+
+        main.rowconfigure(
+            2,
+            weight=1
+        )
+
+        self.log_text = tk.Text(
+            log_frame,
+            height=8,
+            wrap="word",
+            state="disabled"
+        )
+
+        self.log_text.pack(
+            fill="both",
+            expand=True
+        )
+
+        status_bar = ttk.Label(
+            self.root,
+            textvariable=self.status_var,
+            relief="sunken",
+            anchor="w",
+            padding=(8, 4)
+        )
+
+        status_bar.grid(
+            row=3,
+            column=0,
+            sticky="ew"
+        )
+
+        self.log(
+            f"{APP_NAME} v{VERSION} พร้อมใช้งาน"
+        )
+
+        if not PSUTIL_AVAILABLE:
+
+            self.log(
+                "คำเตือน: ไม่พบ psutil → ใช้ tasklist แทน"
+            )
+
+        if not TRAY_AVAILABLE:
+
+            self.log(
+                "คำเตือน: ไม่พบ pystray/Pillow → System Tray ไม่พร้อม"
+            )
+
+        if not ensure_setdpi():
+
+            self.log(
+                "คำเตือน: ไม่พบ SetDpi.exe"
+            )
+
+    # ========================================================
+    # CONFIG
+    # ========================================================
+
+    def save_settings(self):
+
+        try:
+
+            interval = float(
+                self.poll_var.get()
+            )
+
+            if interval < 0.2:
+                raise ValueError
+
+        except Exception:
+
+            messagebox.showerror(
+                "ค่าไม่ถูกต้อง",
+                "Polling ต้องเป็นตัวเลขตั้งแต่ 0.2 วินาทีขึ้นไป"
+            )
+
+            return
+
+        self.config["normal_scale"] = (
+            self.normal_scale_var.get()
+        )
+
+        self.config["monitor"] = (
+            self.monitor_var.get()
+        )
+
+        self.config["poll_interval"] = interval
+
+        self.config["auto_start_monitor"] = (
+            self.auto_monitor_var.get()
+        )
+
+        self.config["restore_on_exit"] = (
+            self.restore_exit_var.get()
+        )
+
+        self.config["start_with_windows"] = (
+            self.start_windows_var.get()
+        )
+
+        self.config["close_action"] = (
+            self.close_action_var.get()
+        )
+
+        if save_config(self.config):
+
+            self.log(
+                "บันทึกการตั้งค่าแล้ว"
+            )
+
+            messagebox.showinfo(
+                "บันทึกสำเร็จ",
+                "บันทึกการตั้งค่าเรียบร้อยครับ"
+            )
+
+        else:
+
+            messagebox.showerror(
+                "ผิดพลาด",
+                "ไม่สามารถบันทึก config.json ได้"
+            )
+
+    def on_options_changed(self):
+
+        self.config["auto_start_monitor"] = (
+            self.auto_monitor_var.get()
+        )
+
+        self.config["restore_on_exit"] = (
+            self.restore_exit_var.get()
+        )
+
+        save_config(self.config)
+
+    def on_close_action_changed(self):
+
+        action = self.close_action_var.get()
+
+        self.config["close_action"] = action
+
+        save_config(self.config)
+
+        if action == "tray":
+
+            self.create_tray()
+
+            self.log(
+                "ตั้งค่าปิดหน้าต่าง → ย่อลง System Tray"
+            )
+
+        else:
+
+            self.log(
+                "ตั้งค่าปิดหน้าต่าง → ปิดโปรแกรม"
+            )
+
+    def on_start_windows_changed(self):
+
+        enabled = self.start_windows_var.get()
+
+        if enabled:
+
+            success, result = (
+                create_startup_shortcut()
+            )
+
+            if success:
+
+                self.log(
+                    "เปิด Start with Windows แล้ว"
+                )
+
+            else:
+
+                self.start_windows_var.set(
+                    False
+                )
+
+                self.config[
+                    "start_with_windows"
+                ] = False
+
+                messagebox.showerror(
+                    "Start with Windows",
+                    f"ไม่สามารถสร้าง Startup Shortcut ได้\n\n{result}"
+                )
+
+                return
+
+        else:
+
+            remove_startup_shortcut()
+
+            self.log(
+                "ปิด Start with Windows แล้ว"
+            )
+
+        self.config[
+            "start_with_windows"
+        ] = enabled
+
+        save_config(self.config)
+
+    def update_startup_state(self):
+
+        enabled = startup_enabled()
+
+        self.start_windows_var.set(
+            enabled
+        )
+
+        self.config[
+            "start_with_windows"
+        ] = enabled
+
+    # ========================================================
+    # APP LIST
+    # ========================================================
+
+    def refresh_list(self):
+
+        selected_ids = set()
+
+        for iid in self.tree.selection():
+
+            selected_ids.add(
+                iid
+            )
+
+        for item in self.tree.get_children():
+
+            self.tree.delete(item)
+
+        processes = get_running_processes()
+
+        apps = list(
+            self.config.get(
+                "applications",
+                []
+            )
+        )
+
+        # Sort by priority
+        apps.sort(
+            key=lambda x: int(
+                x.get(
+                    "priority",
+                    100
+                )
+            )
+        )
+
+        for app in apps:
+
+            app_id = app.get("id")
+
+            running = app_matches(
+                app,
+                processes
+            )
+
+            enabled = (
+                "✓"
+                if app.get(
+                    "enabled",
+                    True
+                )
+                else "✕"
+            )
+
+            status = (
+                "กำลังทำงาน"
+                if running
+                else "ไม่ทำงาน"
+            )
+
+            self.tree.insert(
+                "",
+                "end",
+                iid=app_id,
+                values=(
+                    enabled,
+                    app.get("exe", ""),
+                    app.get("scale", ""),
+                    app.get("priority", 100),
+                    status,
+                    app.get("path", "")
+                )
+            )
+
+        # Restore selection
+        for iid in selected_ids:
+
+            if self.tree.exists(iid):
+
+                self.tree.selection_add(
+                    iid
+                )
+
+        self.root.after(
+            2000,
+            self.periodic_refresh
+        )
+
+    def periodic_refresh(self):
+
+        try:
+
+            if self.root.winfo_exists():
+
+                self.refresh_list()
+
+        except Exception:
+            pass
+
+    def get_selected_apps(self):
+
+        selected = []
+
+        ids = self.tree.selection()
+
+        apps = self.config.get(
+            "applications",
+            []
+        )
+
+        for app in apps:
+
+            if app.get("id") in ids:
+                selected.append(app)
+
+        return selected
+
+    def tree_click(self, event):
+
+        region = self.tree.identify(
+            "region",
+            event.x,
+            event.y
+        )
+
+        if region != "cell":
+            return
+
+        column = self.tree.identify_column(
+            event.x
+        )
+
+        if column != "#1":
+            return
+
+        row = self.tree.identify_row(
+            event.y
+        )
+
+        if not row:
+            return
+
+        for app in self.config.get(
+            "applications",
+            []
+        ):
+
+            if app.get("id") == row:
+
+                app["enabled"] = not app.get(
+                    "enabled",
+                    True
+                )
+
+                save_config(
+                    self.config
+                )
+
+                self.refresh_list()
+
+                break
+
+    # ========================================================
+    # ADD
+    # ========================================================
+
+    def add_application(self):
+
+        dialog = AppDialog(
+            self.root,
+            title="เพิ่ม Auto Scale",
+            app=None
+        )
+
+        self.root.wait_window(
+            dialog.window
+        )
+
+        if dialog.result:
+
+            app = normalize_app(
+                dialog.result
+            )
+
+            self.config[
+                "applications"
+            ].append(app)
+
+            save_config(
+                self.config
+            )
+
+            self.refresh_list()
+
+            self.log(
+                f"เพิ่มรายการ: {app['exe']}"
+            )
+
+    # ========================================================
+    # EDIT
+    # ========================================================
+
+    def edit_selected(self, event=None):
+
+        selected = self.get_selected_apps()
+
+        if len(selected) != 1:
+
+            if len(selected) > 1:
+
+                messagebox.showinfo(
+                    "แก้ไขรายการ",
+                    "กรุณาเลือกรายการเดียวครับ"
+                )
+
+            return
+
+        app = selected[0]
+
+        dialog = AppDialog(
+            self.root,
+            title="แก้ไข Auto Scale",
+            app=app
+        )
+
+        self.root.wait_window(
+            dialog.window
+        )
+
+        if dialog.result:
+
+            new_app = normalize_app(
+                dialog.result
+            )
+
+            for i, item in enumerate(
+                self.config["applications"]
+            ):
+
+                if item.get("id") == app.get("id"):
+
+                    self.config[
+                        "applications"
+                    ][i] = new_app
+
+                    break
+
+            save_config(
+                self.config
+            )
+
+            self.refresh_list()
+
+            self.log(
+                f"แก้ไขรายการ: {new_app['exe']}"
+            )
+
+    # ========================================================
+    # DELETE
+    # ========================================================
+
+    def delete_application(self):
+
+        selected = self.get_selected_apps()
+
+        if not selected:
+            messagebox.showinfo(
+                "ลบรายการ",
+                "กรุณาเลือกรายการก่อนครับ"
+            )
+            return
+
+        if not messagebox.askyesno(
+            "ยืนยัน",
+            f"ต้องการลบ {len(selected)} รายการหรือไม่?"
+        ):
+            return
+
+        ids = {
+            app.get("id")
+            for app in selected
+        }
+
+        self.config[
+            "applications"
+        ] = [
+            app
+            for app in self.config[
+                "applications"
+            ]
+            if app.get("id") not in ids
+        ]
+
+        save_config(
+            self.config
+        )
+
+        self.refresh_list()
+
+        self.log(
+            f"ลบรายการแล้ว {len(selected)} รายการ"
+        )
+
+    # ========================================================
+    # TEST SCALE
+    # ========================================================
+
+    def test_scale(self):
+
+        selected = self.get_selected_apps()
+
+        if not selected:
+
+            messagebox.showinfo(
+                "ทดสอบ Scale",
+                "กรุณาเลือกรายการก่อนครับ"
+            )
+
+            return
+
+        app = selected[0]
+
+        scale = app.get(
+            "scale",
+            "100%"
+        )
+
+        if not messagebox.askyesno(
+            "ทดสอบ Scale",
+            f"ต้องการเปลี่ยน Scale เป็น {scale} หรือไม่?"
+        ):
+            return
+
+        success, result = set_scale(
+            scale,
+            self.get_monitor()
+        )
+
+        if success:
+
+            self.log(
+                f"ทดสอบ Scale สำเร็จ → {scale}"
+            )
+
+            self.status_var.set(
+                f"Scale ปัจจุบัน → {scale}"
+            )
+
+        else:
+
+            messagebox.showerror(
+                "Test Scale",
+                result
+            )
+
+            self.log(
+                f"Test Scale Error: {result}"
+            )
+
+    # ========================================================
+    # READ SCALE
+    # ========================================================
+
+    def read_current_scale(self):
+
+        scale = get_current_scale(
+            self.get_monitor()
+        )
+
+        if scale:
+
+            self.normal_scale_var.set(
+                scale
+            )
+
+            self.log(
+                f"Scale ปัจจุบัน: {scale}"
+            )
+
+            messagebox.showinfo(
+                "Scale ปัจจุบัน",
+                f"Windows Scale ปัจจุบันคือ {scale}"
+            )
+
+        else:
+
+            self.log(
+                "ไม่สามารถอ่าน Scale ปัจจุบันได้"
+            )
+
+            messagebox.showerror(
+                "อ่าน Scale",
+                "ไม่สามารถอ่าน Scale จาก SetDpi.exe ได้ครับ"
+            )
+
+    # ========================================================
+    # RESTORE
+    # ========================================================
+
+    def manual_restore(self):
+
+        scale = self.engine.original_scale
+
+        if not scale:
+
+            scale = self.normal_scale_var.get()
+
+        success, result = set_scale(
+            scale,
+            self.get_monitor()
+        )
+
+        if success:
+
+            self.engine.original_scale = None
+            self.engine.active_app_id = None
+            self.engine.last_scale = None
+
+            self.log(
+                f"Manual Restore → {scale}"
+            )
+
+            self.status_var.set(
+                f"Restore → {scale}"
+            )
+
+        else:
+
+            messagebox.showerror(
+                "Restore",
+                result
+            )
+
+    # ========================================================
+    # LAUNCH
+    # ========================================================
+
+    def launch_selected(self):
+
+        selected = self.get_selected_apps()
+
+        if len(selected) != 1:
+
+            messagebox.showinfo(
+                "เปิดโปรแกรม",
+                "กรุณาเลือกรายการเดียวครับ"
+            )
+
+            return
+
+        app = selected[0]
+
+        path = app.get(
+            "path",
+            ""
+        ).strip()
+
+        if not path:
+
+            messagebox.showerror(
+                "เปิดโปรแกรม",
+                "รายการนี้ไม่มี Path โปรแกรม"
+            )
+
+            return
+
+        if not Path(path).exists():
+
+            messagebox.showerror(
+                "เปิดโปรแกรม",
+                f"ไม่พบไฟล์:\n{path}"
+            )
+
+            return
+
+        try:
+
+            subprocess.Popen(
+                [path],
+                cwd=str(
+                    Path(path).parent
+                )
+            )
+
+            self.log(
+                f"เปิดโปรแกรม: {path}"
+            )
+
+        except Exception as e:
+
+            messagebox.showerror(
+                "เปิดโปรแกรม",
+                str(e)
+            )
+
+    # ========================================================
+    # MONITOR
+    # ========================================================
+
+    def toggle_monitor(self):
+
+        if self.engine.running:
+
+            self.stop_monitor()
+
+        else:
+
+            self.start_monitor()
+
+    def start_monitor(self):
+
+        if self.engine.running:
+            return
+
+        if not ensure_setdpi():
+
+            messagebox.showerror(
+                "Auto Monitor",
+                "ไม่พบ SetDpi.exe\n\n"
+                "กรุณาวาง SetDpi.exe ไว้ในโฟลเดอร์เดียวกับ AutoScale.py"
+            )
+
+            return
+
+        self.engine.start()
+
+        self.update_monitor_button()
+
+    def stop_monitor(self):
+
+        self.engine.stop(
+            restore=self.restore_exit_var.get()
+        )
+
+        self.update_monitor_button()
+
+    def update_monitor_button(self):
+
+        buttons = []
+
+        # Search all widgets isn't ideal.
+        # Update toolbar button by scanning.
+        def scan(widget):
+
+            for child in widget.winfo_children():
+
+                try:
+
+                    text = child.cget("text")
+
+                    if (
+                        "เริ่ม Auto Monitor" in str(text)
+                        or "หยุด Auto Monitor" in str(text)
+                    ):
+
+                        if self.engine.running:
+
+                            child.configure(
+                                text="■ หยุด Auto Monitor"
+                            )
+
+                        else:
+
+                            child.configure(
+                                text="▶ เริ่ม Auto Monitor"
+                            )
+
+                except Exception:
+                    pass
+
+                scan(child)
+
+        scan(self.root)
+
+    # ========================================================
+    # STATUS
+    # ========================================================
+
+    def update_status_async(self, text):
+
+        try:
+
+            self.root.after(
+                0,
+                lambda: self.status_var.set(
+                    text
+                )
+            )
+
+        except Exception:
+            pass
+
+    def log(self, text):
+
+        timestamp = datetime.now().strftime(
+            "%H:%M:%S"
+        )
+
+        message = (
+            f"[{timestamp}] {text}\n"
+        )
+
+        try:
+
+            self.root.after(
+                0,
+                self._write_log,
+                message
+            )
+
+        except Exception:
+            print(message, end="")
+
+    def _write_log(self, message):
+
+        try:
+
+            self.log_text.configure(
+                state="normal"
+            )
+
+            self.log_text.insert(
+                "end",
+                message
+            )
+
+            self.log_text.see(
+                "end"
+            )
+
+            self.log_text.configure(
+                state="disabled"
+            )
+
+        except Exception:
+            pass
+
+    # ========================================================
+    # SETTINGS HELPERS
+    # ========================================================
+
+    def get_monitor(self):
+
+        return str(
+            self.monitor_var.get()
+        ).strip()
+
+    def get_poll_interval(self):
+
+        try:
+
+            value = float(
+                self.poll_var.get()
+            )
+
+            if value < 0.2:
+                return 0.2
+
+            return value
+
+        except Exception:
+
+            return 1.0
+
+    # ========================================================
+    # TRAY
+    # ========================================================
+
+    def create_tray(self):
+
+        if not TRAY_AVAILABLE:
+
+            return
+
+        if self.tray_icon is not None:
+            return
+
+        try:
+
+            image = create_tray_image()
+
+            menu = pystray.Menu(
+                pystray.MenuItem(
+                    "เปิด AutoScale Manager",
+                    self.tray_show
+                ),
+
+                pystray.Menu.SEPARATOR,
+
+                pystray.MenuItem(
+                    "เริ่ม Auto Monitor",
+                    self.tray_start_monitor,
+                    enabled=lambda item: not self.engine.running
+                ),
+
+                pystray.MenuItem(
+                    "หยุด Auto Monitor",
+                    self.tray_stop_monitor,
+                    enabled=lambda item: self.engine.running
+                ),
+
+                pystray.Menu.SEPARATOR,
+
+                pystray.MenuItem(
+                    "ปิดโปรแกรม",
+                    self.tray_exit
+                )
+            )
+
+            self.tray_icon = pystray.Icon(
+                "AutoScaleManager",
+                image,
+                APP_NAME,
+                menu
+            )
+
+            threading.Thread(
+                target=self.tray_icon.run,
+                daemon=True
+            ).start()
+
+        except Exception as e:
+
+            self.tray_icon = None
+
+            self.log(
+                f"สร้าง System Tray ไม่สำเร็จ: {e}"
+            )
+
+    def tray_show(self, icon=None, item=None):
+
+        try:
+
+            self.root.after(
+                0,
+                self.show_window
+            )
+
+        except Exception:
+            pass
+
+    def tray_start_monitor(
+        self,
+        icon=None,
+        item=None
+    ):
+
+        try:
+
+            self.root.after(
+                0,
+                self.start_monitor
+            )
+
+        except Exception:
+            pass
+
+    def tray_stop_monitor(
+        self,
+        icon=None,
+        item=None
+    ):
+
+        try:
+
+            self.root.after(
+                0,
+                self.stop_monitor
+            )
+
+        except Exception:
+            pass
+
+    def tray_exit(
+        self,
+        icon=None,
+        item=None
+    ):
+
+        try:
+
+            self.root.after(
+                0,
+                self.real_exit_program
+            )
+
+        except Exception:
+            pass
+
+    def hide_to_tray(self):
+
+        if not TRAY_AVAILABLE:
+
+            self.log(
+                "ไม่สามารถย่อลง Tray ได้ "
+                "เนื่องจากไม่ได้ติดตั้ง pystray/Pillow"
+            )
+
+            self.root.withdraw()
+
+            return
+
+        self.create_tray()
+
+        self.root.withdraw()
+
+        self.log(
+            "ย่อโปรแกรมลง System Tray"
+        )
+
+        self.status_var.set(
+            "ทำงานอยู่ใน System Tray"
+        )
+
+    def show_window(self):
+
+        self.root.deiconify()
+
+        self.root.lift()
+
+        self.root.focus_force()
+
+        self.log(
+            "เปิดหน้าต่าง AutoScale Manager"
+        )
+
+    # ========================================================
+    # CLOSE
+    # ========================================================
+
+    def on_close(self):
+
+        if self.real_exit:
+            return
+
+        action = self.close_action_var.get()
+
+        if action == "tray":
+
+            self.hide_to_tray()
+
+        else:
+
+            self.real_exit_program()
+
+    def real_exit_program(self):
+
+        if self.real_exit:
+            return
+
+        self.real_exit = True
+
+        self.log(
+            "กำลังปิด AutoScale Manager..."
+        )
+
+        # Restore Scale
+        if self.restore_exit_var.get():
+
+            try:
+
+                self.engine.stop(
+                    restore=True
+                )
+
+            except Exception as e:
+
+                print(
+                    "Restore error:",
+                    e
+                )
+
+        else:
+
+            try:
+
+                self.engine.stop(
+                    restore=False
+                )
+
+            except Exception:
+                pass
+
+        # Stop tray
+        try:
+
+            if self.tray_icon:
+
+                self.tray_icon.stop()
+
+                self.tray_icon = None
+
+        except Exception:
+            pass
+
+        # Save config
+        self.config[
+            "close_action"
+        ] = self.close_action_var.get()
+
+        self.config[
+            "auto_start_monitor"
+        ] = self.auto_monitor_var.get()
+
+        self.config[
+            "start_with_windows"
+        ] = self.start_windows_var.get()
+
+        self.config[
+            "restore_on_exit"
+        ] = self.restore_exit_var.get()
+
+        save_config(
+            self.config
+        )
+
+        try:
+
+            self.root.destroy()
+
+        except Exception:
+            pass
+
+
+# ============================================================
+# APPLICATION DIALOG
+# ============================================================
+
+class AppDialog:
+
+    def __init__(
+        self,
+        parent,
+        title,
+        app=None
+    ):
+
+        self.result = None
+
+        self.window = tk.Toplevel(
+            parent
+        )
+
+        self.window.title(
+            title
+        )
+
+        self.window.geometry(
+            "620x360"
+        )
+
+        self.window.resizable(
+            False,
+            False
+        )
+
+        self.window.transient(
+            parent
+        )
+
+        self.window.grab_set()
+
+        # Variables
+        self.path_var = tk.StringVar(
+            value=(
+                app.get("path", "")
+                if app else ""
+            )
+        )
+
+        self.exe_var = tk.StringVar(
+            value=(
+                app.get("exe", "")
+                if app else ""
+            )
+        )
+
+        self.scale_var = tk.StringVar(
+            value=(
+                app.get("scale", "100%")
+                if app else "100%"
+            )
+        )
+
+        self.priority_var = tk.StringVar(
+            value=str(
+                app.get("priority", 100)
+                if app else 100
+            )
+        )
+
+        self.enabled_var = tk.BooleanVar(
+            value=(
+                app.get("enabled", True)
+                if app else True
+            )
+        )
+
+        self.create_gui()
+
+    def create_gui(self):
+
+        frame = ttk.Frame(
+            self.window,
+            padding=20
+        )
+
+        frame.pack(
+            fill="both",
+            expand=True
+        )
+
+        frame.columnconfigure(
+            1,
+            weight=1
+        )
+
+        # ----------------------------------------------------
+        # Path
+        # ----------------------------------------------------
+
+        ttk.Label(
+            frame,
+            text="โปรแกรม:"
+        ).grid(
+            row=0,
+            column=0,
+            sticky="w",
+            pady=8
+        )
+
+        path_entry = ttk.Entry(
+            frame,
+            textvariable=self.path_var
+        )
+
+        path_entry.grid(
+            row=0,
+            column=1,
+            sticky="ew",
+            pady=8,
+            padx=10
+        )
+
+        ttk.Button(
+            frame,
+            text="เลือก...",
+            command=self.browse
+        ).grid(
+            row=0,
+            column=2,
+            pady=8
+        )
+
+        # ----------------------------------------------------
+        # EXE
+        # ----------------------------------------------------
+
+        ttk.Label(
+            frame,
+            text="Process EXE:"
+        ).grid(
+            row=1,
+            column=0,
+            sticky="w",
+            pady=8
+        )
+
+        ttk.Entry(
+            frame,
+            textvariable=self.exe_var
+        ).grid(
+            row=1,
+            column=1,
+            columnspan=2,
+            sticky="ew",
+            pady=8,
+            padx=10
+        )
+
+        # ----------------------------------------------------
+        # Scale
+        # ----------------------------------------------------
+
+        ttk.Label(
+            frame,
+            text="Scale:"
+        ).grid(
+            row=2,
+            column=0,
+            sticky="w",
+            pady=8
+        )
+
+        ttk.Combobox(
+            frame,
+            textvariable=self.scale_var,
+            values=SCALE_OPTIONS,
+            state="readonly",
+            width=15
+        ).grid(
+            row=2,
+            column=1,
+            sticky="w",
+            pady=8,
+            padx=10
+        )
+
+        # ----------------------------------------------------
+        # Priority
+        # ----------------------------------------------------
+
+        ttk.Label(
+            frame,
+            text="Priority:"
+        ).grid(
+            row=3,
+            column=0,
+            sticky="w",
+            pady=8
+        )
+
+        ttk.Entry(
+            frame,
+            textvariable=self.priority_var,
+            width=15
+        ).grid(
+            row=3,
+            column=1,
+            sticky="w",
+            pady=8,
+            padx=10
+        )
+
+        ttk.Label(
+            frame,
+            text="เลขน้อย = สำคัญกว่า"
+        ).grid(
+            row=3,
+            column=2,
+            sticky="w"
+        )
+
+        # ----------------------------------------------------
+        # Enabled
+        # ----------------------------------------------------
+
+        ttk.Checkbutton(
+            frame,
+            text="เปิดใช้งานรายการนี้",
+            variable=self.enabled_var
+        ).grid(
+            row=4,
+            column=0,
+            columnspan=3,
+            sticky="w",
+            pady=12
+        )
+
+        # ----------------------------------------------------
+        # Buttons
+        # ----------------------------------------------------
+
+        button_frame = ttk.Frame(
+            frame
+        )
+
+        button_frame.grid(
+            row=6,
+            column=0,
+            columnspan=3,
+            pady=(25, 0)
+        )
+
+        ttk.Button(
+            button_frame,
+            text="บันทึก",
+            command=self.save
+        ).pack(
+            side="left",
+            padx=5
+        )
+
+        ttk.Button(
+            button_frame,
+            text="ยกเลิก",
+            command=self.cancel
+        ).pack(
+            side="left",
+            padx=5
+        )
+
+        ttk.Label(
+            frame,
+            text=(
+                "ตัวอย่าง: C:\\Program Files\\App\\app.exe"
+            ),
+            foreground="#666666"
+        ).grid(
+            row=7,
+            column=0,
+            columnspan=3,
+            pady=(15, 0)
+        )
+
+    def browse(self):
+
+        path = filedialog.askopenfilename(
+            title="เลือกไฟล์โปรแกรม",
+            filetypes=[
+                (
+                    "Executable",
+                    "*.exe"
+                ),
+                (
+                    "All files",
+                    "*.*"
+                )
+            ]
+        )
+
+        if not path:
+            return
+
+        self.path_var.set(
+            path
+        )
+
+        self.exe_var.set(
+            Path(path).name
+        )
+
+    def save(self):
+
+        path = self.path_var.get().strip()
+
+        exe = self.exe_var.get().strip()
+
+        if not exe and path:
+
+            exe = Path(path).name
+
+        if not exe:
+
+            messagebox.showerror(
+                "ข้อมูลไม่ครบ",
+                "กรุณาระบุ Process EXE"
+            )
+
+            return
+
+        try:
+
+            priority = int(
+                self.priority_var.get()
+            )
+
+        except Exception:
+
+            messagebox.showerror(
+                "Priority",
+                "Priority ต้องเป็นตัวเลข"
+            )
+
+            return
+
+        if priority < 0:
+
+            messagebox.showerror(
+                "Priority",
+                "Priority ต้องไม่ติดลบ"
+            )
+
+            return
+
+        self.result = {
+            "id": uuid.uuid4().hex,
+            "exe": exe,
+            "path": path,
+            "scale": self.scale_var.get(),
+            "priority": priority,
+            "enabled": self.enabled_var.get()
+        }
+
+        self.window.destroy()
+
+    def cancel(self):
+
+        self.result = None
+
+        self.window.destroy()
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+
+    if os.name != "nt":
+
+        print(
+            "AutoScale Manager รองรับ Windows เท่านั้น"
+        )
+
+        return
+
+    root = tk.Tk()
+
+    try:
+
+        style = ttk.Style()
+
+        if "vista" in style.theme_names():
+
+            style.theme_use(
+                "vista"
+            )
+
+    except Exception:
+        pass
+
+    app = AutoScaleManager(
+        root
+    )
+
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,17 @@
+2026-09-10 01:10:01 | INFO | AutoScale Manager v4.0 พร้อมใช้งาน
+2026-09-10 01:10:01 | INFO | System Tray พร้อมใช้งาน
+2026-09-10 01:10:01 | INFO | Auto Monitor เริ่มทำงาน
+2026-09-10 01:10:07 | INFO | เปิด Start Hidden to Tray
+2026-09-10 01:10:09 | INFO | ย่อโปรแกรมลง System Tray
+2026-09-10 01:10:10 | INFO | เปิดหน้าต่าง AutoScale Manager
+2026-09-10 01:10:10 | INFO | เปิดหน้าต่าง AutoScale Manager
+2026-09-10 01:10:11 | INFO | ย่อโปรแกรมลง System Tray
+2026-09-10 01:10:13 | INFO | เปิดหน้าต่าง AutoScale Manager
+2026-09-10 01:10:23 | INFO | จำ Scale เดิม: 100%
+2026-09-10 01:10:23 | INFO | พบ Code.exe → Scale 200%
+2026-09-10 01:10:24 | INFO | เปลี่ยน Scale สำเร็จ: 200%
+2026-09-10 01:10:27 | INFO | ไม่พบโปรแกรมเป้าหมาย → Restore Scale
+2026-09-10 01:10:27 | INFO | Restore สำเร็จ: 100%
+2026-09-10 01:10:59 | INFO | ย่อโปรแกรมลง System Tray
+2026-09-10 01:11:02 | INFO | กำลังปิด AutoScale Manager...
+2026-09-10 01:11:02 | INFO | Auto Monitor หยุดทำงาน
